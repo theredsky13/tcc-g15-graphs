@@ -38,8 +38,11 @@ Please report if it worked / didn't work for you. Your feedback is highly apprec
 - ✔️ Semi-manual fan speed control
 - ✔️ Option to automatically enable G-mode when GPU/CPU temperature reaches critical
 - ✔️ Support for keyboard G-mode hotkey
+- ✔️ Scrollable graphs of the whole session: CPU/GPU temperature, CPU/GPU load, RAM and disk activity, with G-mode periods shaded (GPU load needs an NVIDIA GPU)
 
 ## UI hints
+
+- Graphs: drag them or use the scroll bar to go back in time, use the mouse wheel to zoom, hover to read exact values. Click a legend chip to hide or show a series, "Live" jumps back to the newest data, and "▾ Graphs" collapses the panel. History is kept in memory for the session only.
 
 - The white dots ("stars") in the corners of the tray icon indicate current G mode state.
 

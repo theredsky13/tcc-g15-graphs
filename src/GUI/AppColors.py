@@ -2,14 +2,22 @@ from enum import Enum
 from typing import Tuple
 
 class Colors(Enum):
-    DARK_GREY   = '#202020'
-    GREY        = '#505050'
-    WHITE       = '#DDDDDD'
-    GREEN       = '#34a853'
-    YELLOW      = '#f1c232'
-    RED         = '#f44336'
-    BLUE        = '#1A6497'
+    WHITE = '#fff'
+    RED = '#f00'
+    YELLOW = '#ff0'
+    GREEN = '#0f0'
+    BLUE = '#338ced'
+    DARK_GREY = '#202020'
+    GREY = '#555'
     
     def rgb(self) -> Tuple[int, int, int]:
-        color = self.value.lstrip('#')
-        return tuple(int(color[i:i+2], 16) for i in (0, 2, 4))
+        color = self.value.lstrip('#').strip()
+        if len(color) == 3:
+            color = ''.join(ch * 2 for ch in color)
+        elif len(color) < 6:
+            color = color.ljust(6, '0')[:6]
+        return (
+            int(color[0:2], 16),
+            int(color[2:4], 16),
+            int(color[4:6], 16),
+        )

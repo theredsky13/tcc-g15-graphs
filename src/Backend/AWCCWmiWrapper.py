@@ -1,6 +1,7 @@
 from enum import Enum
-from typing import Optional, Tuple, Union
-from wmi import _wmi_object # type: ignore
+from typing import Dict, Optional, Tuple
+from wmi import _wmi_object  # type: ignore
+
 
 class AWCCWmiWrapper:
     SENSOR_ID_FIRST = 0x01
@@ -9,91 +10,112 @@ class AWCCWmiWrapper:
     FAN_ID_LAST = 0x63
 
     class ThermalMode(Enum):
-        Custom = 0
+        Custom = 0x00
+        Quiet = 0x96
+        Battery = 0xA5
         Balanced = 0x97
         G_Mode = 0xAB
 
-    _balancedModePatch = None # type: Optional[Union[False, int]]
-    _USTT_Balanced = 0xA0
+    # Fallback / USTT mappings per mode:
+    # - Balanced: USTT 0xA0 -> legacy 0x97
+    # - Quiet: USTT 0xA3 -> legacy 0x96
+    # - Battery: USTT Low Power 0xA5 -> legacy Quiet 0x96
+    _MODE_ALT_CODES: Dict[ThermalMode, Tuple[int, ...]] = {
+        ThermalMode.Custom: (0x00,),
+        ThermalMode.Balanced: (0xA0, 0x97),
+        ThermalMode.Quiet: (0xA3, 0x96),
+        ThermalMode.Battery: (0xA5, 0x96),
+        ThermalMode.G_Mode: (0xAB,),
+    }
 
     def __init__(self, awcc: _wmi_object) -> None:
         self._awcc = awcc
+        self._resolvedModeCodes: Dict[AWCCWmiWrapper.ThermalMode, int] = {}
 
     def GetSensorTemperature(self, sensorId: int) -> Optional[int]:
-        if not (sensorId in range(self.SENSOR_ID_FIRST, self.SENSOR_ID_LAST + 1)): return None
-        arg = ((sensorId & 0xFF) << 8) | 4
-        return self._call('Thermal_Information', arg)
+        if not (self.SENSOR_ID_FIRST <= sensorId <= self.SENSOR_ID_LAST):
+            return None
+        return self._call('Thermal_Information', ((sensorId & 0xFF) << 8) | 4)
 
     def GetFanRPMPercent(self, fanId: int) -> Optional[int]:
-        if not (fanId in range(self.FAN_ID_FIRST, self.FAN_ID_LAST + 1)): return None
-        arg = ((fanId & 0xFF) << 8) | 6
-        return self._call('Thermal_Information', arg)
+        if not (self.FAN_ID_FIRST <= fanId <= self.FAN_ID_LAST):
+            return None
+        return self._call('Thermal_Information', ((fanId & 0xFF) << 8) | 6)
 
     def GetFanRPM(self, fanId: int) -> Optional[int]:
-        if not (fanId in range(self.FAN_ID_FIRST, self.FAN_ID_LAST + 1)): return None
-        arg = ((fanId & 0xFF) << 8) | 5
-        return self._call('Thermal_Information', arg)
-
+        if not (self.FAN_ID_FIRST <= fanId <= self.FAN_ID_LAST):
+            return None
+        return self._call('Thermal_Information', ((fanId & 0xFF) << 8) | 5)
 
     def GetFanRelatedSensorsCountById(self, fanId: int) -> Optional[int]:
-        if not (fanId in range(self.FAN_ID_FIRST, self.FAN_ID_LAST + 1)): return None
-        arg = ((fanId & 0xFF) << 8) | 1
-        return self._call('GetFanSensors', arg)
+        if not (self.FAN_ID_FIRST <= fanId <= self.FAN_ID_LAST):
+            return None
+        return self._call('GetFanSensors', ((fanId & 0xFF) << 8) | 1)
 
     def GetFanRelatdSensorsById(self, fanId: int, sensorIndex: int) -> Optional[int]:
-        if not (fanId in range(self.FAN_ID_FIRST, self.FAN_ID_LAST + 1)): return None
-        arg = ((sensorIndex & 0xFF) << 16) | ((fanId & 0xFF) << 8) | 2
-        return self._call('GetFanSensors', arg)
+        if not (self.FAN_ID_FIRST <= fanId <= self.FAN_ID_LAST):
+            return None
+        return self._call('GetFanSensors', ((sensorIndex & 0xFF) << 16) | ((fanId & 0xFF) << 8) | 2)
 
     def GetFanIdsAndRelatedSensorsCount(self) -> list[Tuple[int, int]]:
         res: list[Tuple[int, int]] = []
         for idx in range(self.FAN_ID_FIRST, self.FAN_ID_LAST + 1):
             count = self.GetFanRelatedSensorsCountById(idx)
-            if count is not None and count > 0: res.append((idx, count))
+            if count is not None and count > 0:
+                res.append((idx, count))
         return res
 
     def GetFanIdsAndRelatedSensorsIds(self) -> list[Tuple[int, Tuple[int, ...]]]:
-        return [ 
+        return [
             (
-                fanId, 
+                fanId,
                 tuple(
-                    id for id in (
+                    sid for sid in (
                         self.GetFanRelatdSensorsById(fanId, idx) for idx in range(sensorCount)
-                    ) if id is not None
+                    ) if sid is not None
                 )
-            ) for fanId, sensorCount in self.GetFanIdsAndRelatedSensorsCount() 
+            ) for fanId, sensorCount in self.GetFanIdsAndRelatedSensorsCount()
         ]
-
 
     def ApplyThermalMode(self, mode: ThermalMode) -> bool:
         if not isinstance(mode, self.ThermalMode):
             raise Exception('Invalid argument: mode is not instance of ThermalMode')
-        value = mode.value
 
-        # Patch balanced mode value for laptops with USTT support
-        if mode == self.ThermalMode.Balanced:
-            if self._balancedModePatch is None:
-                self._balancedModePatch = self._USTT_Balanced if self._Thermal_Control(self._USTT_Balanced) else False
-                print(f'Balanced mode patch: {self._balancedModePatch}')
-            if isinstance(self._balancedModePatch, int):
-                value = self._balancedModePatch
+        resolved = self._resolvedModeCodes.get(mode)
+        if resolved is not None:
+            return self._Thermal_Control(resolved)
 
-        return self._Thermal_Control(value)
+        for code in self._MODE_ALT_CODES.get(mode, (mode.value,)):
+            if self._Thermal_Control(code):
+                self._resolvedModeCodes[mode] = code
+                print(f'Thermal mode {mode.name} resolved to 0x{code:02X}')
+                return True
+        return False
 
     def SetAddonSpeedPercent(self, fanId: int, speed: int) -> bool:
-        if not (fanId in range(self.FAN_ID_FIRST, self.FAN_ID_LAST + 1)): return False
-        if speed > 0xFF: speed = 0xFF
+        if not (self.FAN_ID_FIRST <= fanId <= self.FAN_ID_LAST):
+            return False
+        if speed > 0xFF:
+            speed = 0xFF
         arg = ((speed & 0xFF) << 16) | ((fanId & 0xFF) << 8) | 2
         return self._call('Thermal_Control', arg) == 0
 
     def _Thermal_Control(self, arg: int) -> bool:
-        arg = ((arg & 0xFF) << 8) | 1
-        return self._call('Thermal_Control', arg) == 0
-        
+        return self._call('Thermal_Control', ((arg & 0xFF) << 8) | 1) == 0
+
     def _call(self, method: str, arg: int) -> Optional[int]:
-        if not hasattr(self._awcc, method) or not callable(getattr(self._awcc, method)):
+        if self._awcc is None:
             return None
-        val: int = getattr(self._awcc, method)(arg)[0]
-        if not isinstance(val, int) or val == -1 or val == 0xFFFFFFFF: 
+        try:
+            fn = getattr(self._awcc, method, None)
+            if not callable(fn):
+                return None
+            result = fn(arg)
+            if not result or not isinstance(result, (tuple, list)):
+                return None
+            val = result[0]
+            if not isinstance(val, int) or val == -1 or val == 0xFFFFFFFF:
+                return None
+            return val
+        except Exception:
             return None
-        return val

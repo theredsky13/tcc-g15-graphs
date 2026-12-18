@@ -1,545 +1,1065 @@
-import sys, os, time, datetime
-from enum import Enum
-from typing import Callable, Literal, Optional, Tuple, List
+import os
+import sys
+from typing import Dict, List, Optional, Tuple
 from PySide6 import QtCore, QtGui, QtWidgets
-from windows_toasts import WindowsToaster, Toast, ToastDuration, ToastDisplayImage
 from Backend.AWCCThermal import AWCCThermal, NoAWCCWMIClass, CannotInstAWCCWMI
-from GUI.QRadioButtonSet import QRadioButtonSet
-from GUI.AppColors import Colors
-from GUI.ThermalUnitWidget import ThermalUnitWidget
-from GUI.QGaugeTrayIcon import QGaugeTrayIcon
-from GUI import HotKey
+from Backend.AppProfileWatcher import AppProfileWatcher
 from Backend.DetectHardware import DetectHardware
-
-GUI_ICON = 'icons/gaugeIcon.png'
-
-def resourcePath(relativePath: str = '.'):
-    return os.path.join(sys._MEIPASS if hasattr(sys, '_MEIPASS') else os.path.abspath('.'), relativePath)
-
-def autorunTask(action: Literal['add', 'remove']) -> int:
-    taskXmlFilePath = resourcePath("tcc_g15_task.xml")
-
-    addCmd = f'schtasks /create /xml "{taskXmlFilePath}" /tn "TCC_G15"'
-    removeCmd = 'schtasks /delete /tn "TCC_G15" /f'
-
-    if action == 'add':
-        # Patch program path in the xml file
-        exeFile = os.path.abspath(sys.argv[0])
-        if exeFile.endswith('.exe'):
-            with open(taskXmlFilePath, 'r') as f:
-                xml = f.read()
-            xml = xml.replace('<!--EXE_FILE_PATH-->', exeFile)
-            with open(taskXmlFilePath, 'w') as f:
-                f.write(xml)
-        else:
-            return -100
-        
-        os.system(removeCmd)
-        return os.system(addCmd)
-    else:
-        return os.system(removeCmd)
-
-def alert(title: str, message: str, type: QtWidgets.QMessageBox.Icon = QtWidgets.QMessageBox.Icon.Information, *, message2: Optional[str] = None) -> None:
-    msg = QtWidgets.QMessageBox(type, title, message)
-    msg.setWindowIcon(QtGui.QIcon(resourcePath(GUI_ICON)))
-    if message2: msg.setInformativeText(message2)
-    msg.setStandardButtons(QtWidgets.QMessageBox.Ok)
-    msg.exec()
-
-def confirm(title: str, message: str, options: Optional[Tuple[str, str]] = None, dontAskAgain: bool = False) -> Tuple[bool, Optional[bool]]:
-    msg = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Question, title, message, QtWidgets.QMessageBox.Yes |  QtWidgets.QMessageBox.No)
-    msg.setWindowIcon(QtGui.QIcon(resourcePath(GUI_ICON)))
-
-    if options is not None:
-        msg.button(QtWidgets.QMessageBox.Yes).setText(options[0])
-        msg.button(QtWidgets.QMessageBox.No).setText(options[1])
-
-    cbDontAskAgain = None
-    if dontAskAgain:
-        cbDontAskAgain = QtWidgets.QCheckBox('Don\'t ask me again.', msg)
-        msg.setCheckBox(cbDontAskAgain)
-
-    return (msg.exec_() == QtWidgets.QMessageBox.Yes, cbDontAskAgain is not None and cbDontAskAgain.isChecked() or None)
+from Backend.SystemMetrics import SystemMetrics
+from GUI.ThermalUnitWidget import ThermalUnitWidget
+from GUI.GraphPanel import GraphPanel
+from GUI.QGaugeTrayIcon import QGaugeTrayIcon
+from GUI.HotKey import HotKey, G_MODE_KEY
+from GUI.AppColors import Colors
 
 
-class QPeriodic:
-    def __init__(self, parent: QtCore.QObject, periodMs: int, callback: Callable) -> None:
-        self._tmr = QtCore.QTimer(parent)
-        self._tmr.setInterval(periodMs)
-        self._tmr.setSingleShot(False)
-        self._tmr.timeout.connect(callback)
-    def start(self):
-        self._tmr.start()
-    def stop(self):
-        self._tmr.stop()
+class QPeriodic(QtCore.QObject):
+    """Lightweight wrapper around QTimer for periodic callbacks."""
 
-class ThermalMode(Enum):
-    Balanced = 'Balanced'
-    G_Mode = 'G_Mode'
-    Custom = 'Custom'
-    
-class SettingsKey(Enum):
-    Mode = "app/mode"
-    CPUFanSpeed = "app/fan/cpu/speed"
-    CPUThresholdTemp = "app/fan/cpu/threshold_temp"
-    GPUFanSpeed = "app/fan/gpu/speed"
-    GPUThresholdTemp = "app/fan/gpu/threshold_temp"
-    FailSafeIsOnFlag = "app/failsafe_is_on_flag"
-    MinimizeOnCloseFlag = "app/minimize_on_close_flag"
+    def __init__(self, parent: Optional[QtCore.QObject], periodMs: int, callback) -> None:
+        super().__init__(parent if isinstance(parent, QtCore.QObject) else None)
+        self._timer = QtCore.QTimer(self)
+        self._timer.setInterval(periodMs)
+        self._timer.timeout.connect(callback)
 
-def errorExit(message: str, message2: Optional[str] = None) -> None:
-    if not QtWidgets.QApplication.instance():
-         QtWidgets.QApplication([])
-    alert("Oh-oh", message, QtWidgets.QMessageBox.Icon.Critical, message2 = message2)
-    sys.exit(1)
+    def start(self) -> None:
+        self._timer.start()
 
-class TCC_GUI(QtWidgets.QWidget):
-    TEMP_UPD_PERIOD_MS = 1000
-    FAILSAFE_CPU_TEMP = 95
-    FAILSAFE_GPU_TEMP = 85
-    FAILSAFE_TRIGGER_DELAY_SEC = 8
-    FAILSAFE_RESET_AFTER_TEMP_IS_OK_FOR_SEC = 60
-    APP_NAME = "Thermal Control Center for Dell G15"
-    APP_VERSION = "1.6.5"
-    APP_DESCRIPTION = "This app is an open-source replacement for Alienware Control Center "
-    APP_URL = "github.com/AlexIII/tcc-g15"
+    def stop(self) -> None:
+        self._timer.stop()
 
-    # Green to Yellow and Yellow to Red thresholds
-    GPU_COLOR_LIMITS = (72, 85)
-    CPU_COLOR_LIMITS = (85, 95)
 
-    # private
-    _failsafeTempIsHighTs = 0                           # Last time when the temp was registered to be high
-    _failsafeTempIsHighStartTs: Optional[int] = None    # Time when the temp first registered to be high (without going lower than the threshold)
-    _failsafeTrippedPrevModeStr: Optional[str] = None   # Mode (Custom, Balanced) before fail-safe tripped, as a string
-    _failsafeOn = True
-    _prevSavedSettingsValues: list = []
+class QKeyPressEater(QtCore.QObject):
+    """Event filter emitting sigEscapePressed when Escape is pressed."""
+    sigEscapePressed = QtCore.Signal()
 
-    _gModeKeySignal = QtCore.Signal()
-    _gModeKeyPrevModeStr: Optional[str] = None
+    def eventFilter(self, obj: QtCore.QObject, event: QtCore.QEvent) -> bool:
+        if event.type() == QtCore.QEvent.Type.KeyPress and isinstance(event, QtGui.QKeyEvent):
+            if event.key() == QtCore.Qt.Key.Key_Escape:
+                self.sigEscapePressed.emit()
+                return True
+        return super().eventFilter(obj, event)
 
-    _toaster = WindowsToaster(APP_NAME)
 
-    _modeSwitch: QRadioButtonSet
+class AboutDialog(QtWidgets.QDialog):
+    """Built-in About dialog showing app info and thermal controls overview."""
 
-    def __init__(self, awcc: AWCCThermal):
-        super().__init__()
-        self._awcc = awcc
+    def __init__(self, version: str = "", parent: Optional[QtWidgets.QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("About Thermal Control Center")
+        self.setMinimumWidth(340)
+        layout = QtWidgets.QVBoxLayout(self)
 
-        self.settings = QtCore.QSettings(self.APP_URL, "AWCC")
-        print(f'Settings location: {self.settings.fileName()}')
-
-        # Set main window props
-        self.setFixedSize(600, 0)
-        self.setWindowFlags(QtCore.Qt.Window | QtCore.Qt.WindowMinimizeButtonHint | QtCore.Qt.WindowCloseButtonHint)
-        self.setWindowIcon(QtGui.QIcon(resourcePath(GUI_ICON)))
-        self.mouseReleaseEvent = lambda evt: (
-            evt.button() == QtCore.Qt.RightButton and
-            alert("About", f"{self.APP_NAME} v{self.APP_VERSION}", message2 = f"{self.APP_DESCRIPTION}\n{self.APP_URL}")
+        heading = f"Thermal Control Center v{version}" if version else "Thermal Control Center"
+        title = QtWidgets.QLabel(f"<b>{heading}</b>")
+        title.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        desc = QtWidgets.QLabel(
+            "Dell G-Series / Alienware Thermal & Fan Controller\n"
+            "with real-time telemetry graphs and per-app auto-profiles."
         )
+        desc.setWordWrap(True)
+        desc.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
 
-        # Set up tray icon
-        self.trayIcon = QGaugeTrayIcon((self.GPU_COLOR_LIMITS, self.CPU_COLOR_LIMITS))
-        menu = QtWidgets.QMenu()
-        # Mode switch
-        menu.addSection("Mode")
-        self._trayMenuModeSwitch = {} # Dict[ThermalMode, QtWidgets.QAction]
-        for m in ThermalMode:
-            modeAction = menu.addAction("-")
-            modeAction.triggered.connect(lambda _, m_value=m.value: self._modeSwitch.setChecked(m_value))
-            self._trayMenuModeSwitch[m.value] = modeAction
-        # Settings
-        menu.addSection("Settings")
-        showAction = menu.addAction("Show")
-        showAction.triggered.connect(self.showNormal)
-        addToAutorunAction = menu.addAction("Enable autorun")
-        def autorunTaskRun(action: Literal['add', 'remove']) -> None:
-            err = autorunTask(action)
-            if err != 0 and action == 'add':
-                alert("Error", f"Failed to {action} autorun task. Error={err}", QtWidgets.QMessageBox.Icon.Critical)
-            else:
-                alert("Success", f"Autorun on system startup {'Enabled' if action == 'add' else 'Disabled'}")
-            # When in minimized state, a wired bug causes the app to close if we won't touch some of the `self.show*()` methods
-            if self.isMinimized():
-                self.showMinimized()
-                self.hide()
-        addToAutorunAction.triggered.connect(lambda: autorunTaskRun('add'))
-        removeFromAutorunAction = menu.addAction("Disable autorun")
-        removeFromAutorunAction.triggered.connect(lambda: autorunTaskRun('remove'))
-        restoreAction = menu.addAction("Restore Default")
-        restoreAction.triggered.connect(self.clearAppSettings)
-        exitAction = menu.addAction("Exit")
-        exitAction.triggered.connect(self.onExit)
-        # Setup tray widget
-        tray = QtWidgets.QSystemTrayIcon(self)
-        tray.setIcon(self.trayIcon)
-        tray.setContextMenu(menu)
-        tray.show()
+        closeBtn = QtWidgets.QPushButton("Close")
+        closeBtn.clicked.connect(self.accept)
 
-        def onTrayIconActivated(trigger):
-            if trigger == QtWidgets.QSystemTrayIcon.ActivationReason.DoubleClick:
-                self.showNormal()
-                self.activateWindow()
-        self.connect(tray, QtCore.SIGNAL("activated(QSystemTrayIcon::ActivationReason)"), onTrayIconActivated)
+        layout.addWidget(title)
+        layout.addSpacing(6)
+        layout.addWidget(desc)
+        layout.addSpacing(12)
+        layout.addWidget(closeBtn)
 
-        # Set up GUI
-        self.setObjectName('QMainWindow')
-        self.setWindowTitle(self.APP_NAME)
 
-        self._thermalGPU = ThermalUnitWidget(self, tempMinMax= (0, 95), tempColorLimits= self.GPU_COLOR_LIMITS, fanMinMax= (0, 5500), sliderMaxAndTick= (120, 20))
-        self._thermalGPU.setTitle('GPU')
-        self._thermalCPU = ThermalUnitWidget(self, tempMinMax= (0, 110), tempColorLimits= self.CPU_COLOR_LIMITS, fanMinMax= (0, 5500), sliderMaxAndTick= (120, 20))
-        self._thermalCPU.setTitle('CPU')
+class AppProfilesDialog(QtWidgets.QDialog):
+    """Built-in modal dialog for assigning thermal profiles to specific .exe names."""
 
-        # Detecting GPU/CPU model is a slow operation, run asynchronously
-        class DetectCpuGpuModelsWorker(QtCore.QObject):
-            finished = QtCore.Signal(str, str)
-            def __init__(self, parent: QtCore.QObject, on_result: Callable[[Optional[str], Optional[str]], None]) -> None:
-                super().__init__()
-                self._t = QtCore.QThread(parent)
-                self.moveToThread(self._t)
-                self.finished.connect(self._t.quit)
-                self.finished.connect(on_result)
-                self._t.started.connect(self._task)
-                self._t.start()
-            def _task(self):
-                print("DetectCpuGpuModelsWorker: started")
-                d = DetectHardware()
-                gpuModel = d.getHardwareName(d.GPUFanIdx)
-                cpuModel = d.getHardwareName(d.CPUFanIdx)
-                print(f"DetectCpuGpuModelsWorker: finished: {gpuModel}, {cpuModel}")
-                self.finished.emit(gpuModel, cpuModel)
-            def start(self):
-                self._t.start()
-        detect = DetectCpuGpuModelsWorker(self, self.updateGaugeTitles)
-        detect.start()
+    def __init__(
+        self,
+        parent: Optional[QtWidgets.QWidget],
+        profiles: List[str],
+        currentMap: Dict[str, str],
+        runningExes: List[str],
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Configure App Profiles")
+        self.resize(480, 360)
+        self._profiles = list(profiles)
+        self._map: Dict[str, str] = dict(currentMap)
 
-        lTherm = QtWidgets.QHBoxLayout()
-        lTherm.addWidget(self._thermalGPU)
-        lTherm.addWidget(self._thermalCPU)
+        root = QtWidgets.QVBoxLayout(self)
 
-        self._modeSwitch = QRadioButtonSet(None, None, list(map(lambda m: (m.name.replace('_', ' '), m.value), ThermalMode)))
+        info = QtWidgets.QLabel(
+            "Assign a thermal profile to automatically activate when an application is in the foreground:"
+        )
+        info.setWordWrap(True)
+        root.addWidget(info)
 
-        # Fail-safe indicator
-        failsafeIndicator = QtWidgets.QLabel()
-        def updFailsafeIndicator() -> None:
-            color = Colors.GREEN.value if self._failsafeOn else Colors.DARK_GREY.value
-            msg = "Normal"
-            if self._failsafeTempIsHighTs > 0: # Fail-safe have tripped at some point in the past
-                color = Colors.YELLOW.value
-                timeStr = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self._failsafeTempIsHighTs))
-                msg = f"Last high temp at {timeStr}"
-                if self._failsafeTrippedPrevModeStr is not None: # Fail-safe is in tripped state now
-                    color = Colors.RED.value
+        self._table = QtWidgets.QTableWidget(0, 2, self)
+        self._table.setHorizontalHeaderLabels(["Executable (.exe)", "Thermal Profile"])
+        self._table.horizontalHeader().setStretchLastSection(True)
+        self._table.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        self._table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        root.addWidget(self._table, 1)
 
-            failsafeIndicator.setStyleSheet(f"QLabel {{ min-height: 14px; min-width: 14px; max-height: 14px; max-width: 14px; border: 1px solid {Colors.GREY.value}; border-radius: 7px; background: {color}; }}")
-            failsafeIndicator.setToolTip(msg)
-        updFailsafeIndicator()
+        addRow = QtWidgets.QHBoxLayout()
+        self._exeCombo = QtWidgets.QComboBox(self)
+        self._exeCombo.setEditable(True)
+        self._exeCombo.lineEdit().setPlaceholderText("e.g. game.exe")
+        for exe in runningExes:
+            self._exeCombo.addItem(exe)
 
-        # Fail-safe temp limits
-        self._limitTempGPU = QtWidgets.QComboBox()
-        self._limitTempGPU.addItems(list(map(lambda v: str(v), range(50, 91))))
-        self._limitTempGPU.setToolTip("Threshold GPU temp")
-        self._limitTempCPU = QtWidgets.QComboBox()
-        self._limitTempCPU.addItems(list(map(lambda v: str(v), range(50, 101))))
-        self._limitTempCPU.setToolTip("Threshold CPU temp")
-        def onLimitGPUChange():
-            val = self._limitTempGPU.currentText()
-            if val.isdigit(): self.FAILSAFE_GPU_TEMP = int(val)
-        self._limitTempGPU.currentIndexChanged.connect(onLimitGPUChange)
-        def onLimitCPUChange():
-            val = self._limitTempCPU.currentText()
-            if val.isdigit(): self.FAILSAFE_CPU_TEMP = int(val)
-        self._limitTempCPU.currentIndexChanged.connect(onLimitCPUChange)
+        self._profCombo = QtWidgets.QComboBox(self)
+        self._profCombo.addItems(self._profiles)
 
-        # Fail-safe checkbox
-        self._failsafeCB = QtWidgets.QCheckBox("Fail-safe")
-        self._failsafeCB.setToolTip(f"Switch to G-mode (fans on max) when GPU temp reaches {self.FAILSAFE_GPU_TEMP}°C or CPU reaches {self.FAILSAFE_CPU_TEMP}°C")
-        def onFailsafeCB():
-            self._failsafeOn = self._failsafeCB.isChecked()
-            self._failsafeTempIsHighTs = 0
-            self._failsafeTrippedPrevModeStr = None
-            self._failsafeTempIsHighStartTs = None
-            updFailsafeIndicator()
-        self._failsafeCB.toggled.connect(onFailsafeCB)
-        self._failsafeCB.setChecked(self._failsafeOn)
+        addBtn = QtWidgets.QPushButton("Add / Update")
+        addBtn.clicked.connect(self._onAddOrUpdate)
+        removeBtn = QtWidgets.QPushButton("Remove Selected")
+        removeBtn.clicked.connect(self._onRemoveSelected)
 
-        failsafeBox = QtWidgets.QHBoxLayout()
-        failsafeBox.addWidget(self._failsafeCB)
-        failsafeBox.addWidget(self._limitTempGPU)
-        failsafeBox.addWidget(self._limitTempCPU)
-        failsafeBox.addWidget(failsafeIndicator)
+        addRow.addWidget(self._exeCombo, 2)
+        addRow.addWidget(self._profCombo, 1)
+        addRow.addWidget(addBtn)
+        addRow.addWidget(removeBtn)
+        root.addLayout(addRow)
 
-        modeBox = QtWidgets.QHBoxLayout()
-        modeBox.addWidget(self._modeSwitch, alignment= QtCore.Qt.AlignLeft)
-        modeBox.addWidget(QtWidgets.QWidget(), alignment= QtCore.Qt.AlignRight) # Insert dummy Widget in order to move the following 'failsafeBox' to the right side
-        modeBox.addLayout(failsafeBox)
+        btnBox = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok | QtWidgets.QDialogButtonBox.StandardButton.Cancel
+        )
+        btnBox.accepted.connect(self.accept)
+        btnBox.rejected.connect(self.reject)
+        root.addWidget(btnBox)
 
-        mainLayout = QtWidgets.QVBoxLayout(self)
-        mainLayout.addLayout(lTherm)
-        mainLayout.addLayout(modeBox)
-        mainLayout.setAlignment(QtCore.Qt.AlignTop)
-        mainLayout.setContentsMargins(10, 0, 10, 0)
+        self._reloadTable()
 
-        # Glue GUI to backend
-        self.gModeHotKey = None
-        self._updateGaugesTask = None
+    def _reloadTable(self) -> None:
+        self._table.setRowCount(0)
+        for exe, prof in sorted(self._map.items()):
+            row = self._table.rowCount()
+            self._table.insertRow(row)
+            exeItem = QtWidgets.QTableWidgetItem(exe)
+            exeItem.setFlags(exeItem.flags() & ~QtCore.Qt.ItemFlag.ItemIsEditable)
+            profItem = QtWidgets.QTableWidgetItem(prof)
+            profItem.setFlags(profItem.flags() & ~QtCore.Qt.ItemFlag.ItemIsEditable)
+            self._table.setItem(row, 0, exeItem)
+            self._table.setItem(row, 1, profItem)
 
-        def setFanSpeed(fan: Literal['GPU', 'CPU'], speed: int) -> None:
-            res = self._awcc.setFanSpeed(self._awcc.GPUFanIdx if fan == 'GPU' else self._awcc.CPUFanIdx, speed)
-            print(f'Set {fan} fan speed to {speed}: ' + ('ok' if res else 'fail'))
+    def _onAddOrUpdate(self) -> None:
+        exe = self._exeCombo.currentText().strip().lower()
+        if not exe:
+            return
+        if not exe.endswith(".exe"):
+            exe += ".exe"
+        prof = self._profCombo.currentText()
+        if prof in self._profiles:
+            self._map[exe] = prof
+            self._reloadTable()
 
-        def updateFanSpeed():
-            if self._modeSwitch.getChecked() != ThermalMode.Custom.value:
-                return
-            setFanSpeed('GPU', self._thermalGPU.getSpeedSlider())
-            setFanSpeed('CPU', self._thermalCPU.getSpeedSlider())
-        self._thermalGPU.speedSliderChanged(updateFanSpeed)
-        self._thermalCPU.speedSliderChanged(updateFanSpeed)
+    def _onRemoveSelected(self) -> None:
+        rows = sorted({idx.row() for idx in self._table.selectedIndexes()}, reverse=True)
+        for r in rows:
+            item = self._table.item(r, 0)
+            if item:
+                self._map.pop(item.text().strip().lower(), None)
+        self._reloadTable()
 
-        def onModeChange(val: str):
-            self._thermalGPU.setSpeedDisabled(val != ThermalMode.Custom.value)
-            self._thermalCPU.setSpeedDisabled(val != ThermalMode.Custom.value)
-            res = self._awcc.setMode(self._awcc.Mode[val])
-            print(f'Set mode {val}: ' + ('ok' if res else 'fail'))
-            if not res:
-                self._errorExit(f"Failed to set mode {val}", "Program is terminated")
-            updateFanSpeed()
-            if val != ThermalMode.G_Mode.value:
-                self._failsafeTrippedPrevModeStr = None # In case the mode was switched manually
-            updFailsafeIndicator()
-            for m in ThermalMode:
-                self._trayMenuModeSwitch[m.value].setText(f"{'•' if m.value == val else ' '} {m.name.replace('_', ' ')}")
+    def resultMap(self) -> Dict[str, str]:
+        return dict(self._map)
 
-        self._modeSwitch.setChecked(ThermalMode.Balanced.value)
-        onModeChange(ThermalMode.Balanced.value)
-        self._modeSwitch.setOnChange(onModeChange)
 
-        def updateAppState():
-            # Get temps and RPMs
-            gpuTemp = self._awcc.getFanRelatedTemp(self._awcc.GPUFanIdx)
-            gpuRPM = self._awcc.getFanRPM(self._awcc.GPUFanIdx)
-            cpuTemp = self._awcc.getFanRelatedTemp(self._awcc.CPUFanIdx)
-            cpuRPM = self._awcc.getFanRPM(self._awcc.CPUFanIdx)
-            # Update UI gauges
-            if gpuTemp is not None: self._thermalGPU.setTemp(gpuTemp)
-            if gpuRPM is not None: self._thermalGPU.setFanRPM(gpuRPM)
-            if cpuTemp is not None: self._thermalCPU.setTemp(cpuTemp)
-            if cpuRPM is not None: self._thermalCPU.setFanRPM(cpuRPM)
-            # print(gpuTemp, gpuRPM, cpuTemp, cpuRPM)
+class MainWindow(QtWidgets.QMainWindow):
+    """Main application window that minimizes to system tray when closed if tray is active."""
 
-            # Handle fail-safe
-            tempIsHigh = (
-                (gpuTemp is None) or (gpuTemp >= self.FAILSAFE_GPU_TEMP) or
-                (cpuTemp is None) or (cpuTemp >= self.FAILSAFE_CPU_TEMP)
-            )
-            
-            if tempIsHigh:
-                self._failsafeTempIsHighTs = time.time()
+    def __init__(self, hideOnClose: bool = True) -> None:
+        super().__init__()
+        self._hideOnClose = hideOnClose
+        self._forceQuit = False
 
-            self._failsafeTempIsHighStartTs = (self._failsafeTempIsHighStartTs or time.time()) if tempIsHigh else None
+    def allowQuit(self) -> None:
+        self._forceQuit = True
 
-            # Trip fail-safe
-            if (self._failsafeOn and 
-                self._modeSwitch.getChecked() != ThermalMode.G_Mode.value and
-                tempIsHigh and
-                time.time() - self._failsafeTempIsHighStartTs > self.FAILSAFE_TRIGGER_DELAY_SEC
-            ):
-                self._failsafeTrippedPrevModeStr = self._modeSwitch.getChecked()
-                self._modeSwitch.setChecked(ThermalMode.G_Mode.value)
-                self._toasterMessageCurrentMode(source='failsafe')
-                print(f'Fail-safe tripped at GPU={gpuTemp} CPU={cpuTemp}')
-
-            # Auto-reset failsafe
-            if (self._failsafeTrippedPrevModeStr is not None and
-                time.time() - self._failsafeTempIsHighTs > self.FAILSAFE_RESET_AFTER_TEMP_IS_OK_FOR_SEC
-            ):
-                self._modeSwitch.setChecked(self._failsafeTrippedPrevModeStr)
-                self._toasterMessageCurrentMode(source='failsafe')
-                self._failsafeTrippedPrevModeStr = None
-                print('Fail-safe reset')
-
-            # Update tray icon
-            self.trayIcon = self.trayIcon.resizeForScreen() or self.trayIcon
-            self.trayIcon.update((gpuTemp, cpuTemp), self._modeSwitch.getChecked() == ThermalMode.G_Mode.value)
-            tray.setIcon(self.trayIcon)
-            tray.setToolTip(f"GPU:    {gpuTemp} °C    {gpuRPM} RPM\nCPU:    {cpuTemp} °C    {cpuRPM} RPM\nMode:    {self._modeSwitch.getChecked().replace('_', ' ')}")
-            
-            # Periodically save app settings
-            self._saveAppSettings()
-
-        self._loadAppSettings()
-
-        self._updateGaugesTask = QPeriodic(self, self.TEMP_UPD_PERIOD_MS, updateAppState)
-        updateAppState()
-        self._updateGaugesTask.start()
-
-        self.gModeHotKey = HotKey.HotKey(HotKey.G_MODE_KEY, self._gModeKeySignal)
-        self._gModeKeySignal.connect(self._onGModeHotKeyPressed)
-        self.gModeHotKey.start()
-
-    def updateGaugeTitles(self, gpuModel, cpuModel):
-        if gpuModel: self._thermalGPU.setTitle(gpuModel)
-        if cpuModel: self._thermalCPU.setTitle(cpuModel)
-
-    def closeEvent(self, event):
-        minimizeOnClose = self.settings.value(SettingsKey.MinimizeOnCloseFlag.value)
-        if minimizeOnClose is not None:
-            minimizeOnClose = str(minimizeOnClose).lower() == 'true'
-        
-        if minimizeOnClose is None:
-            # minimizeOnClose is not set, prompt user
-            (toExit, dontAskAgain) = confirm("Exit", "Do you want to exit or minimize to tray?", ("Exit", "Minimize"), True)
-            minimizeOnClose = not toExit
-            if dontAskAgain:
-                self.settings.setValue(SettingsKey.MinimizeOnCloseFlag.value, minimizeOnClose)
-
-        if minimizeOnClose:
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        if self._hideOnClose and not self._forceQuit and QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
             event.ignore()
             self.hide()
-        else:
-            self.onExit()
-        return
-
-    # onExit() connected to systray_Exit
-    def onExit(self):
-        print("exit")
-        # Set mode to Balanced before exit
-        prevMode = self._modeSwitch.getChecked()
-        self._modeSwitch.setChecked(ThermalMode.Balanced.value)
-        if prevMode != ThermalMode.Balanced.value:
-            self._toasterMessageCurrentMode()
-        self._destroy()
-        sys.exit(0)
-
-    def _errorExit(self, message: str, message2: Optional[str] = None) -> None:
-        self._destroy()
-        errorExit(message, message2)
-
-    def _destroy(self):
-        if self.gModeHotKey is not None:
-            self.gModeHotKey.stop()
-            self.gModeHotKey.wait()
-        if self.gModeHotKey is not None:
-            self._updateGaugesTask.stop()
-        print('Cleanup: done')
-
-    def _onGModeHotKeyPressed(self):
-        current = self._modeSwitch.getChecked()
-        if current == ThermalMode.G_Mode.value:
-            self._modeSwitch.setChecked(self._gModeKeyPrevModeStr or ThermalMode.Balanced.value)
-        else:
-            self._gModeKeyPrevModeStr = current
-            self._modeSwitch.setChecked(ThermalMode.G_Mode.value)
-        self._toasterMessageCurrentMode()
-
-    def _toasterMessageCurrentMode(self, source: Optional[Literal['failsafe']] = None) -> None:
-        sourceStr = f" [Fail-safe]" if source == 'failsafe' else ""
-        self.toasterMessage(
-            [
-                self._modeSwitch.getChecked().replace('_', ' '),
-                f"GPU: {self._thermalGPU.getTemp()}°C, CPU: {self._thermalCPU.getTemp()}°C",
-                "Thermal mode changed" + sourceStr
-            ],
-            source != 'failsafe'
-        )
-
-    def toasterMessage(self, message: List[str | None], expire = True) -> None:
-        toast = Toast(duration=ToastDuration.Short, expiration_time= (datetime.datetime.now() + datetime.timedelta(seconds=5)) if expire else None)
-        toast.text_fields = message
-        toast.AddImage(ToastDisplayImage.fromPath(resourcePath(GUI_ICON)))
-        self._toaster.show_toast(toast)
-
-    def _saveAppSettings(self):
-        curValues = [
-            self._modeSwitch.getChecked(),
-            self._thermalCPU.getSpeedSlider(),
-            self._thermalGPU.getSpeedSlider(),
-            self.FAILSAFE_CPU_TEMP,
-            self.FAILSAFE_GPU_TEMP,
-            self._failsafeOn
-        ]
-        if curValues == self._prevSavedSettingsValues:
             return
-        self._prevSavedSettingsValues = curValues
+        super().closeEvent(event)
 
-        self.settings.setValue(SettingsKey.Mode.value, self._modeSwitch.getChecked())
-        self.settings.setValue(SettingsKey.CPUFanSpeed.value, self._thermalCPU.getSpeedSlider())
-        self.settings.setValue(SettingsKey.GPUFanSpeed.value, self._thermalGPU.getSpeedSlider())
-        self.settings.setValue(SettingsKey.CPUThresholdTemp.value, self.FAILSAFE_CPU_TEMP)
-        self.settings.setValue(SettingsKey.GPUThresholdTemp.value, self.FAILSAFE_GPU_TEMP)
-        self.settings.setValue(SettingsKey.FailSafeIsOnFlag.value, self._failsafeOn)
 
-    def _loadAppSettings(self):
-        savedMode = self.settings.value(SettingsKey.Mode.value)
-        if savedMode not in [m.value for m in ThermalMode]:
-            savedMode = ThermalMode.Balanced.value
-        self._modeSwitch.setChecked(savedMode)
-        savedSpeed = self.settings.value(SettingsKey.CPUFanSpeed.value)
-        self._thermalCPU.setSpeedSlider(savedSpeed)
-        savedSpeed = self.settings.value(SettingsKey.GPUFanSpeed.value)
-        self._thermalGPU.setSpeedSlider(savedSpeed)
-        savedTemp = self.settings.value(SettingsKey.CPUThresholdTemp.value) or 95
-        self._limitTempCPU.setCurrentText(str(savedTemp))
-        savedTemp = self.settings.value(SettingsKey.GPUThresholdTemp.value) or 85
-        self._limitTempGPU.setCurrentText(str(savedTemp))
-        savedFailsafe = self.settings.value(SettingsKey.FailSafeIsOnFlag.value) or 'true'
-        self._failsafeCB.setChecked(str(savedFailsafe).lower() == 'true')
+def errorExit(msg: str) -> None:
+    """Display a critical error message box and exit with code 1."""
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+    QtWidgets.QMessageBox.critical(None, "Thermal Control Center - Error", msg)
+    sys.exit(1)
 
-    def clearAppSettings(self):
-        (isYes, _) = confirm("Reset to Default", "Do you want to reset all settings to default?", ("Reset", "Cancel"))
-        if not isYes: return
-        self.settings.clear()
-        self._loadAppSettings()
 
-    def G_Mode_key_Pressed(self, val):
-        print("G_Mode_key " + str(val))
+def runApp(startMinimized: bool = False, version: str = "") -> int:
+    """Instantiate Qt application, AWCC thermal backend, and main GUI window."""
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    app.setStyleSheet(
+        f"QWidget {{ background-color: {Colors.DARK_GREY.value}; color: {Colors.WHITE.value}; }}"
+        f"QGroupBox {{ border: 1px solid {Colors.GREY.value}; border-radius: 4px; margin-top: 8px; padding: 10px 8px 8px 8px; }}"
+        f"QGroupBox::title {{ subcontrol-origin: margin; left: 8px; padding: 0 4px; }}"
+        f"QRadioButton {{ spacing: 7px; padding: 2px 4px 2px 2px; }}"
+        f"QRadioButton::indicator {{ width: 12px; height: 12px; border-radius: 7px; border: 1.5px solid #9c9c9c; background-color: {Colors.DARK_GREY.value}; }}"
+        f"QRadioButton::indicator:hover {{ border-color: {Colors.WHITE.value}; }}"
+        f"QRadioButton::indicator:checked {{ border: 1.5px solid {Colors.BLUE.value}; background-color: qradialgradient(cx:0.5, cy:0.5, radius:0.45, fx:0.5, fy:0.5, stop:0 {Colors.BLUE.value}, stop:0.65 {Colors.BLUE.value}, stop:0.75 {Colors.DARK_GREY.value}, stop:1 {Colors.DARK_GREY.value}); }}"
+        f"QPushButton {{ background-color: #2c2c2c; border: 1px solid {Colors.GREY.value}; border-radius: 4px; padding: 4px 10px; }}"
+        f"QPushButton:hover {{ border-color: {Colors.WHITE.value}; }}"
+        f"QPushButton:checked {{ background-color: {Colors.BLUE.value}; border-color: {Colors.BLUE.value}; }}"
+        f"QMenuBar, QMenu {{ background-color: {Colors.DARK_GREY.value}; color: {Colors.WHITE.value}; }}"
+        f"QMenu::item:selected {{ background-color: {Colors.BLUE.value}; }}"
+    )
 
-def runApp(startMinimized = False) -> int:
-    app = QtWidgets.QApplication([])
-
-    # Setup backend
     try:
         awcc = AWCCThermal()
-    except NoAWCCWMIClass:
-        errorExit("AWCC WMI class not found in the system.", "You don't have some drivers installed or your system is not supported.")
-    except CannotInstAWCCWMI:
-        errorExit("Couldn't instantiate AWCC WMI class.", "Make sure you're running as Admin.")
+    except (NoAWCCWMIClass, CannotInstAWCCWMI) as ex:
+        errorExit(str(ex))
+        return 1
+    except Exception as ex:
+        errorExit(f"Failed to initialize AWCC WMI backend:\n{ex}")
+        return 1
 
-    mainWindow = TCC_GUI(awcc)
-    mainWindow.setStyleSheet(f"""
-        QGauge {{
-            border: 1px solid gray;
-            border-radius: 3px;
-            background-color: {Colors.GREY.value};
-        }}
-        QGauge::chunk {{
-            background-color: {Colors.BLUE.value};
-        }}
-        * {{
-            color: {Colors.WHITE.value};
-            background-color: {Colors.DARK_GREY.value};
-        }}
-        QToolTip {{
-            background-color: black; 
-            color: {Colors.WHITE.value};
-            border: 1px solid {Colors.DARK_GREY.value};
-            border-radius: 3;
-        }}
-        QComboBox {{
-            border: 1px solid gray;
-            border-radius: 3px;
-            padding: 1px 0.6em 1px 3px;
-        }}
-        QComboBox::disabled {{
-            color: {Colors.GREY.value};
-        }}
-    """)
+    gui: Optional[AppGUI] = None
+    try:
+        gui = AppGUI(awcc=awcc, app=app, startMinimized=bool(startMinimized), version=version)
+        return app.exec()
+    finally:
+        if gui is not None:
+            gui._destroy()
 
-    if startMinimized:
-        mainWindow.showMinimized()
-        mainWindow.hide()
-    else:
-        mainWindow.show()
 
-    return app.exec()
+class AppGUI(QtCore.QObject):
+    gModeKeyPressed = QtCore.Signal()
+
+    TEMP_UPD_PERIOD_MS = 1000
+    FAN_MIN_MAX = (0, 6500)
+    FAN_MAX_SLIDER = 100
+    FAN_SLIDER_STEP = 10
+    GPU_TEMP_MIN_MAX = (0, 110)
+    GPU_TEMP_LIMITS = (70, 85)
+    CPU_TEMP_MIN_MAX = (0, 115)
+    CPU_TEMP_LIMITS = (75, 95)
+    OVERHEAT_DWELL_SEC = 5
+    OVERHEAT_COOLDOWN_SEC = 60.0
+    OVERHEAT_HYSTERESIS_C = 5
+    WMI_STALE_STREAK_LIMIT = 3
+    PROFILE_TO_MODE: Dict[str, AWCCThermal.ModeType] = {
+        'Balanced': AWCCThermal.Mode.Balanced,
+        'Quiet': AWCCThermal.Mode.Quiet,
+        'Battery': AWCCThermal.Mode.Battery,
+        'G-Mode': AWCCThermal.Mode.G_Mode,
+        'Custom': AWCCThermal.Mode.Custom,
+    }
+    MODE_TO_PROFILE: Dict[AWCCThermal.ModeType, str] = {v: k for k, v in PROFILE_TO_MODE.items()}
+
+    def __init__(
+        self,
+        awcc: AWCCThermal,
+        app: QtWidgets.QApplication,
+        startMinimized: bool = False,
+        version: str = "",
+    ) -> None:
+        """Initialize main window, background WMI poller, presets, graphs, and tray icon."""
+        super().__init__(app)
+        self._awcc = awcc
+        self._app = app
+        self._version = version
+        self._destroyed = False
+        self.gModeHotKey: Optional[HotKey] = None
+        self._updateGaugesTask: Optional[QPeriodic] = None
+        self._lastSetThermalMode: Optional[AWCCThermal.ModeType] = None
+        self._customFanSpeed: int = self.FAN_MAX_SLIDER // 2
+        self._autoProfileEnabled: bool = False
+        self._appProfileMap: Dict[str, str] = {}
+        self._autoSwitchedByApp: Optional[str] = None
+        self._manualOverrideExe: Optional[str] = None
+        self._lastModeVal: Optional[str] = None
+        self._themeName: str = "Stealth"
+        self._lastTrayState: Optional[Tuple[Optional[int], Optional[int], str, str]] = None
+        self._latestThermal: Tuple[Optional[int], Optional[int], Optional[int], Optional[int]] = (None, None, None, None)
+        self._thermalPollBusy: bool = False
+        self._bgAwcc: Optional[AWCCThermal] = None
+        self._bgComInitialized: bool = False
+        self._thermalThread: Optional[QtCore.QThread] = None
+        self._thermalTimer: Optional[QtCore.QTimer] = None
+        self._bgConsecutiveEmptyPolls: int = 0
+        self._lastApplyAttemptTime: float = 0.0
+        self._overheatAlertsEnabled: bool = True
+        self._cpuOverheatThreshold: int = self.CPU_TEMP_LIMITS[1]
+        self._gpuOverheatThreshold: int = self.GPU_TEMP_LIMITS[1]
+        self._cpuHighSec: int = 0
+        self._gpuHighSec: int = 0
+        self._cpuAlertLatched: bool = False
+        self._gpuAlertLatched: bool = False
+        self._lastCpuAlertTime: float = 0.0
+        self._lastGpuAlertTime: float = 0.0
+
+        trayAvailable = QtWidgets.QSystemTrayIcon.isSystemTrayAvailable()
+        self.window = MainWindow(hideOnClose=trayAvailable)
+        title = f"Thermal Control Center v{version}" if version else "Thermal Control Center"
+        self.window.setWindowTitle(title)
+        self.window.setWindowFlag(QtCore.Qt.WindowType.WindowMaximizeButtonHint, True)
+
+        if hasattr(sys, "_MEIPASS"):
+            basePath = sys._MEIPASS
+        else:
+            basePath = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        iconPath = os.path.join(basePath, "assets", "tcc-g15.ico")
+        fallbackIcon = self._app.style().standardIcon(QtWidgets.QStyle.StandardPixmap.SP_ComputerIcon)
+        appIcon = QtGui.QIcon(iconPath) if os.path.exists(iconPath) else fallbackIcon
+        self.window.setWindowIcon(appIcon)
+
+        self.settings = QtCore.QSettings("tcc-g15", "tcc-g15")
+        self._profileWatcher = AppProfileWatcher()
+
+        # System tray setup using QGaugeTrayIcon QPixmap renderer
+        self._trayIcon: Optional[QtWidgets.QSystemTrayIcon] = None
+        self._trayGaugePixmap: Optional[QGaugeTrayIcon] = None
+        self._trayModeActions: Dict[str, QtGui.QAction] = {}
+        if trayAvailable:
+            try:
+                self._trayGaugePixmap = QGaugeTrayIcon((self.CPU_TEMP_LIMITS, self.GPU_TEMP_LIMITS))
+                self._trayIcon = QtWidgets.QSystemTrayIcon(self.window)
+                self._trayIcon.setIcon(appIcon)
+                self._trayIcon.setToolTip(title)
+
+                trayMenu = QtWidgets.QMenu(self.window)
+                showAction = trayMenu.addAction("Show Window")
+                showAction.triggered.connect(self._showFromTray)
+                trayMenu.addSeparator()
+
+                for modeVal in ['Balanced', 'Quiet', 'Battery', 'G-Mode', 'Custom']:
+                    act = trayMenu.addAction(modeVal)
+                    act.setCheckable(True)
+                    act.triggered.connect(lambda _checked=False, m=modeVal: self._onTrayModePicked(m))
+                    self._trayModeActions[modeVal] = act
+
+                trayMenu.addSeparator()
+                quitAction = trayMenu.addAction("Quit")
+                quitAction.triggered.connect(self._quitFromTray)
+
+                self._trayIcon.setContextMenu(trayMenu)
+                self._trayIcon.activated.connect(self._onTrayActivated)
+                self._trayIcon.show()
+            except Exception as ex:
+                print(f"Tray icon init skipped: {ex}")
+                self._trayIcon = None
+
+        self._app.aboutToQuit.connect(self._destroy)
+
+        menuBar = self.window.menuBar()
+        viewMenu = menuBar.addMenu("View")
+        self._themeActions: Dict[str, QtGui.QAction] = {}
+        for tName in ("Stealth", "G-Series"):
+            tAct = QtGui.QAction(f"Theme: {tName}", self.window)
+            tAct.setCheckable(True)
+            tAct.triggered.connect(lambda _checked=False, name=tName: self._onThemePicked(name))
+            viewMenu.addAction(tAct)
+            self._themeActions[tName] = tAct
+
+        helpMenu = menuBar.addMenu("Help")
+        aboutAction = QtGui.QAction("About", self.window)
+        aboutAction.triggered.connect(self._showAboutDialog)
+        helpMenu.addAction(aboutAction)
+        helpMenu.addSeparator()
+        exitAction = QtGui.QAction("Quit Application", self.window)
+        exitAction.triggered.connect(self._quitFromTray)
+        helpMenu.addAction(exitAction)
+
+        mainWidget = QtWidgets.QWidget(self.window)
+        self.window.setCentralWidget(mainWidget)
+
+        mainGrid = QtWidgets.QGridLayout()
+        mainWidget.setLayout(mainGrid)
+
+        hw = None
+        try:
+            hw = DetectHardware()
+        except Exception:
+            hw = None
+
+        gpuName = None
+        cpuName = None
+        if hw is not None:
+            try:
+                gpuName = hw.getHardwareName(DetectHardware.GPUFanIdx)
+            except Exception:
+                pass
+            try:
+                cpuName = hw.getHardwareName(DetectHardware.CPUFanIdx)
+            except Exception:
+                pass
+
+        self._gpuWidget = ThermalUnitWidget(
+            mainWidget,
+            self.GPU_TEMP_MIN_MAX,
+            self.GPU_TEMP_LIMITS,
+            self.FAN_MIN_MAX,
+            (self.FAN_MAX_SLIDER, self.FAN_SLIDER_STEP),
+        )
+        self._gpuWidget.setTitle(gpuName or "GPU")
+
+        self._cpuWidget = ThermalUnitWidget(
+            mainWidget,
+            self.CPU_TEMP_MIN_MAX,
+            self.CPU_TEMP_LIMITS,
+            self.FAN_MIN_MAX,
+            (self.FAN_MAX_SLIDER, self.FAN_SLIDER_STEP),
+        )
+        self._cpuWidget.setTitle(cpuName or "CPU")
+
+        mainGrid.addWidget(self._gpuWidget, 0, 0, QtCore.Qt.AlignTop)
+        mainGrid.addWidget(self._cpuWidget, 0, 1, QtCore.Qt.AlignTop)
+
+        self._gpuWidget.speedSliderChanged(self._setFansSpeed)
+        self._cpuWidget.speedSliderChanged(self._setFansSpeed)
+
+        # Graph panel (canvas + controls separated for left/right column swap)
+        self._graphPanel = GraphPanel(mainWidget, metrics=SystemMetrics(pollDisk=False))
+        self._graphPanel.rangeChanged.connect(self._onGraphRangeChanged)
+
+        # Bottom-left: graph range controls & series toggle chips
+        self.graphControlsBox = QtWidgets.QGroupBox("Graph controls & series", mainWidget)
+        graphCtrlLayout = QtWidgets.QVBoxLayout()
+        graphCtrlLayout.addWidget(self._graphPanel.controlsWidget)
+        self.graphControlsBox.setLayout(graphCtrlLayout)
+        mainGrid.addWidget(self.graphControlsBox, 1, 0, 1, 2, QtCore.Qt.AlignTop)
+
+        # Top-right: horizontal thermal profile selector & auto-profile controls
+        self.modeGroupBox = QtWidgets.QGroupBox("Thermal profile", mainWidget)
+        modeLayout = QtWidgets.QHBoxLayout()
+        modeLayout.setContentsMargins(6, 4, 6, 4)
+        modeLayout.setSpacing(10)
+        self.modeGroupBox.setLayout(modeLayout)
+        mainGrid.addWidget(self.modeGroupBox, 0, 2, QtCore.Qt.AlignTop)
+
+        self.radioButtons: Dict[str, QtWidgets.QRadioButton] = {}
+        for modeVal in ['Balanced', 'Quiet', 'Battery', 'G-Mode', 'Custom']:
+            rb = QtWidgets.QRadioButton(modeVal)
+            rb.toggled.connect(self._onRadioButtonToggled)
+            modeLayout.addWidget(rb)
+            self.radioButtons[modeVal] = rb
+
+        modeLayout.addStretch(1)
+
+        self.autoProfileBtn = QtWidgets.QPushButton("Auto-Profile: OFF")
+        self.autoProfileBtn.setCheckable(True)
+        self.autoProfileBtn.clicked.connect(self._onAutoProfileBtnClicked)
+        modeLayout.addWidget(self.autoProfileBtn)
+
+        self.configureAppsBtn = QtWidgets.QPushButton("Configure App Profiles...")
+        self.configureAppsBtn.clicked.connect(self._openAppProfilesDialog)
+        modeLayout.addWidget(self.configureAppsBtn)
+
+        # Bottom-right: 2x2 graphs & timeline scrollbar
+        mainGrid.addWidget(self._graphPanel, 1, 2)
+        mainGrid.setColumnStretch(2, 1)
+        mainGrid.setRowStretch(1, 1)
+
+        self._loadAppSettings()
+        self._updateAutoProfileBtnStyle()
+        self._startThermalPollThread()
+
+        self._updateGaugesTask = QPeriodic(self, self.TEMP_UPD_PERIOD_MS, self.updateAppState)
+        self.updateAppState()
+        self._updateGaugesTask.start()
+
+        try:
+            self.gModeKeyPressed.connect(self._toggleGMode)
+            self.gModeHotKey = HotKey(G_MODE_KEY, self.gModeKeyPressed)
+            self.gModeHotKey.start()
+        except Exception as ex:
+            print(f"Hotkey listener skipped: {ex}")
+
+        keyPressEater = QKeyPressEater(self.window)
+        keyPressEater.sigEscapePressed.connect(self.window.close)
+        self.window.installEventFilter(keyPressEater)
+
+        if startMinimized and self._trayIcon is not None:
+            self.window.hide()
+        else:
+            self.window.show()
+
+    def _onGraphRangeChanged(self, _label: str) -> None:
+        """Persist updated graph time range whenever the user picks a range."""
+        self._saveAppSettings()
+
+    def _updateAutoProfileBtnStyle(self) -> None:
+        """Sync Auto-Profile button text and checked state with `_autoProfileEnabled`."""
+        if not hasattr(self, "autoProfileBtn"):
+            return
+        self.autoProfileBtn.blockSignals(True)
+        self.autoProfileBtn.setChecked(self._autoProfileEnabled)
+        self.autoProfileBtn.setText("Auto-Profile: ON" if self._autoProfileEnabled else "Auto-Profile: OFF")
+        self.autoProfileBtn.blockSignals(False)
+
+    def _onAutoProfileBtnClicked(self, checked: bool) -> None:
+        """Toggle automatic foreground app profile switching."""
+        self._autoProfileEnabled = bool(checked)
+        self._manualOverrideExe = None
+        self._autoSwitchedByApp = None
+        self._updateAutoProfileBtnStyle()
+        self._saveAppSettings()
+        if self._autoProfileEnabled:
+            self._evaluateAutoProfile()
+
+    def _openAppProfilesDialog(self) -> None:
+        """Open dialog to configure per-executable thermal profile rules."""
+        runningExes = AppProfileWatcher.listRunningUserExes()
+        dlg = AppProfilesDialog(
+            self.window,
+            profiles=list(self.PROFILE_TO_MODE.keys()),
+            currentMap=self._appProfileMap,
+            runningExes=runningExes,
+        )
+        if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+            self._appProfileMap = dlg.resultMap()
+            self._manualOverrideExe = None
+            self._autoSwitchedByApp = None
+            self._saveAppSettings()
+            if self._autoProfileEnabled:
+                self._evaluateAutoProfile()
+
+    def _evaluateAutoProfile(self) -> None:
+        """Apply profile mapped to the current foreground executable when auto-profile is enabled."""
+        if not self._autoProfileEnabled or not self._appProfileMap:
+            return
+        fgExe = self._profileWatcher.getForegroundExe()
+        if not fgExe:
+            return
+        mappedProfile = self._appProfileMap.get(fgExe)
+        if mappedProfile and mappedProfile in self.PROFILE_TO_MODE:
+            if self._manualOverrideExe == fgExe:
+                return
+            self._manualOverrideExe = None
+            if self._currentSelectedModeName() != mappedProfile:
+                self._setModeProgrammatically(mappedProfile)
+                self._saveAppSettings(activeModeName=mappedProfile)
+            self._autoSwitchedByApp = fgExe
+        else:
+            self._manualOverrideExe = None
+            if self._autoSwitchedByApp is not None:
+                self._autoSwitchedByApp = None
+                if self._currentSelectedModeName() != "Balanced":
+                    self._setModeProgrammatically("Balanced")
+                    self._saveAppSettings(activeModeName="Balanced")
+
+    def _toggleGMode(self) -> None:
+        """Toggle between G-Mode and Balanced when hotkey is pressed."""
+        nextMode = "Balanced" if self._currentSelectedModeName() == "G-Mode" else "G-Mode"
+        self._setModeProgrammatically(nextMode)
+        self._saveAppSettings(activeModeName=nextMode)
+
+    def _startThermalPollThread(self) -> None:
+        """Start background thread for WMI sensor/fan polling with thread-local COM AWCC instance."""
+        self._thermalThread = QtCore.QThread()
+        self._thermalTimer = QtCore.QTimer()
+        self._thermalTimer.setInterval(self.TEMP_UPD_PERIOD_MS)
+        self._thermalTimer.moveToThread(self._thermalThread)
+        self._thermalThread.started.connect(self._initThermalWorker, QtCore.Qt.DirectConnection)
+        self._thermalThread.started.connect(self._thermalTimer.start)
+        self._thermalThread.finished.connect(self._cleanupThermalWorker, QtCore.Qt.DirectConnection)
+        self._thermalTimer.timeout.connect(self._pollThermalInBackground, QtCore.Qt.DirectConnection)
+        self._thermalThread.start()
+
+    @QtCore.Slot()
+    def _initThermalWorker(self) -> None:
+        """Initialize COM and create a thread-local AWCCThermal WMI instance on the worker thread."""
+        try:
+            import pythoncom  # type: ignore
+            pythoncom.CoInitialize()
+            self._bgComInitialized = True
+        except Exception:
+            self._bgComInitialized = False
+        try:
+            self._bgAwcc = AWCCThermal()
+            self._bgConsecutiveEmptyPolls = 0
+        except Exception as ex:
+            print(f"Background AWCC WMI init failed: {ex}")
+            self._bgAwcc = None
+
+    @QtCore.Slot()
+    def _cleanupThermalWorker(self) -> None:
+        """Release thread-local AWCCThermal instance and uninitialize COM on worker thread exit."""
+        self._bgAwcc = None
+        self._bgConsecutiveEmptyPolls = 0
+        if self._bgComInitialized:
+            try:
+                import pythoncom  # type: ignore
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
+            self._bgComInitialized = False
+
+    @QtCore.Slot()
+    def _pollThermalInBackground(self) -> None:
+        """Read GPU/CPU temperatures and fan RPMs off the UI thread, recovering stale WMI sessions."""
+        if self._thermalPollBusy or self._destroyed:
+            return
+        self._thermalPollBusy = True
+        try:
+            if self._bgAwcc is None:
+                self._bgAwcc = AWCCThermal()
+            gpuTemp = self._bgAwcc.getFanRelatedTemp(self._bgAwcc.GPUFanIdx)
+            gpuRPM = self._bgAwcc.getFanRPM(self._bgAwcc.GPUFanIdx)
+            cpuTemp = self._bgAwcc.getFanRelatedTemp(self._bgAwcc.CPUFanIdx)
+            cpuRPM = self._bgAwcc.getFanRPM(self._bgAwcc.CPUFanIdx)
+
+            if all(v is None for v in (gpuTemp, gpuRPM, cpuTemp, cpuRPM)):
+                self._bgConsecutiveEmptyPolls += 1
+                if self._bgConsecutiveEmptyPolls >= self.WMI_STALE_STREAK_LIMIT:
+                    print("AWCC WMI returned empty readings across ticks; reconnecting session...")
+                    if not self._bgAwcc.reconnect():
+                        self._bgAwcc = None
+                    self._bgConsecutiveEmptyPolls = 0
+            else:
+                self._bgConsecutiveEmptyPolls = 0
+                self._latestThermal = (gpuTemp, gpuRPM, cpuTemp, cpuRPM)
+        except Exception as ex:
+            print(f"Thermal poll error: {ex}")
+            self._bgConsecutiveEmptyPolls = 0
+            self._bgAwcc = None
+        finally:
+            self._thermalPollBusy = False
+
+    def _readLatestThermal(self) -> Tuple[Optional[int], Optional[int], Optional[int], Optional[int]]:
+        """Return latest background thermal sample, falling back to direct read if empty."""
+        if self._latestThermal == (None, None, None, None):
+            try:
+                gpuTemp = self._awcc.getFanRelatedTemp(self._awcc.GPUFanIdx)
+                gpuRPM = self._awcc.getFanRPM(self._awcc.GPUFanIdx)
+                cpuTemp = self._awcc.getFanRelatedTemp(self._awcc.CPUFanIdx)
+                cpuRPM = self._awcc.getFanRPM(self._awcc.CPUFanIdx)
+                self._latestThermal = (gpuTemp, gpuRPM, cpuTemp, cpuRPM)
+            except Exception:
+                pass
+        return self._latestThermal
+
+    def _loadAppSettings(self) -> None:
+        """Load persisted profile, auto-profile rules, custom fan speed, and graph range."""
+        savedMode = str(self.settings.value("thermalProfile", "Balanced"))
+        if savedMode not in self.PROFILE_TO_MODE:
+            savedMode = "Balanced"
+
+        savedCustomSpeed = self.settings.value("customFanSpeed", self.FAN_MAX_SLIDER // 2)
+        try:
+            self._customFanSpeed = max(0, min(self.FAN_MAX_SLIDER, int(savedCustomSpeed)))
+        except Exception:
+            self._customFanSpeed = self.FAN_MAX_SLIDER // 2
+
+        self._gpuWidget.setSpeedSlider(self._customFanSpeed)
+        self._cpuWidget.setSpeedSlider(self._customFanSpeed)
+
+        self._autoProfileEnabled = str(self.settings.value("autoProfileEnabled", "false")).lower() == "true"
+        self._overheatAlertsEnabled = str(self.settings.value("overheatAlertsEnabled", "true")).lower() == "true"
+        savedTheme = str(self.settings.value("themeName", "Stealth"))
+        self._themeName = savedTheme if savedTheme in ("Stealth", "G-Series") else "Stealth"
+        self._applyTheme(self._themeName, save=False)
+
+        try:
+            self._cpuOverheatThreshold = int(self.settings.value("cpuOverheatThreshold", self.CPU_TEMP_LIMITS[1]))
+        except Exception:
+            self._cpuOverheatThreshold = self.CPU_TEMP_LIMITS[1]
+
+        try:
+            self._gpuOverheatThreshold = int(self.settings.value("gpuOverheatThreshold", self.GPU_TEMP_LIMITS[1]))
+        except Exception:
+            self._gpuOverheatThreshold = self.GPU_TEMP_LIMITS[1]
+
+        rawMap = self.settings.value("appProfileMap", {})
+        parsedMap: Dict[str, str] = {}
+        if isinstance(rawMap, dict):
+            for k, v in rawMap.items():
+                exeKey = str(k).strip().lower()
+                profVal = str(v).strip()
+                if exeKey and profVal in self.PROFILE_TO_MODE:
+                    parsedMap[exeKey] = profVal
+        self._appProfileMap = parsedMap
+
+        savedRange = str(self.settings.value("graphRange", ""))
+        if savedRange:
+            self._graphPanel.setRangeByLabel(savedRange)
+
+        self._setModeProgrammatically(savedMode)
+
+    def _saveAppSettings(self, activeModeName: Optional[str] = None) -> None:
+        """Persist current profile and user configuration to QSettings."""
+        modeToSave = activeModeName if activeModeName in self.PROFILE_TO_MODE else self._currentSelectedModeName()
+        self.settings.setValue("thermalProfile", modeToSave)
+        self.settings.setValue("customFanSpeed", self._customFanSpeed)
+        self.settings.setValue("autoProfileEnabled", self._autoProfileEnabled)
+        self.settings.setValue("overheatAlertsEnabled", self._overheatAlertsEnabled)
+        self.settings.setValue("cpuOverheatThreshold", self._cpuOverheatThreshold)
+        self.settings.setValue("gpuOverheatThreshold", self._gpuOverheatThreshold)
+        self.settings.setValue("appProfileMap", self._appProfileMap)
+        self.settings.setValue("themeName", self._themeName)
+        rng = self._graphPanel.rangeLabel()
+        if rng:
+            self.settings.setValue("graphRange", rng)
+
+    def _onThemePicked(self, themeName: str) -> None:
+        """Switch UI/tray accent theme and persist preference."""
+        self._applyTheme(themeName, save=True)
+
+    def _applyTheme(self, themeName: str, save: bool = True) -> None:
+        """Update theme selection state, tray badge color cue, and persisted setting."""
+        resolved = themeName if themeName in ("Stealth", "G-Series") else "Stealth"
+        self._themeName = resolved
+        for name, act in getattr(self, "_themeActions", {}).items():
+            act.setChecked(name == resolved)
+        if resolved == "G-Series":
+            self._app.setStyleSheet(
+                f"QWidget {{ background-color: #1b1e24; color: #f2f5f8; }}"
+                f"QGroupBox {{ border: 1px solid #3e4756; border-radius: 4px; margin-top: 8px; padding: 10px 8px 8px 8px; }}"
+                f"QGroupBox::title {{ subcontrol-origin: margin; left: 8px; padding: 0 4px; }}"
+                f"QRadioButton {{ spacing: 7px; padding: 2px 4px 2px 2px; }}"
+                f"QRadioButton::indicator {{ width: 12px; height: 12px; border-radius: 7px; border: 1.5px solid #9aa5b4; background-color: #1b1e24; }}"
+                f"QRadioButton::indicator:hover {{ border-color: #f2f5f8; }}"
+                f"QRadioButton::indicator:checked {{ border: 1.5px solid #2ea8ff; background-color: qradialgradient(cx:0.5, cy:0.5, radius:0.45, fx:0.5, fy:0.5, stop:0 #2ea8ff, stop:0.65 #2ea8ff, stop:0.75 #1b1e24, stop:1 #1b1e24); }}"
+                f"QPushButton {{ background-color: #242933; border: 1px solid #3e4756; border-radius: 4px; padding: 4px 10px; }}"
+                f"QPushButton:hover {{ border-color: #f2f5f8; }}"
+                f"QPushButton:checked {{ background-color: #2ea8ff; border-color: #2ea8ff; }}"
+                f"QMenuBar, QMenu {{ background-color: #1b1e24; color: #f2f5f8; }}"
+                f"QMenu::item:selected {{ background-color: #2ea8ff; }}"
+            )
+        else:
+            self._app.setStyleSheet(
+                f"QWidget {{ background-color: {Colors.DARK_GREY.value}; color: {Colors.WHITE.value}; }}"
+                f"QGroupBox {{ border: 1px solid {Colors.GREY.value}; border-radius: 4px; margin-top: 8px; padding: 10px 8px 8px 8px; }}"
+                f"QGroupBox::title {{ subcontrol-origin: margin; left: 8px; padding: 0 4px; }}"
+                f"QRadioButton {{ spacing: 7px; padding: 2px 4px 2px 2px; }}"
+                f"QRadioButton::indicator {{ width: 12px; height: 12px; border-radius: 7px; border: 1.5px solid #9c9c9c; background-color: {Colors.DARK_GREY.value}; }}"
+                f"QRadioButton::indicator:hover {{ border-color: {Colors.WHITE.value}; }}"
+                f"QRadioButton::indicator:checked {{ border: 1.5px solid {Colors.BLUE.value}; background-color: qradialgradient(cx:0.5, cy:0.5, radius:0.45, fx:0.5, fy:0.5, stop:0 {Colors.BLUE.value}, stop:0.65 {Colors.BLUE.value}, stop:0.75 {Colors.DARK_GREY.value}, stop:1 {Colors.DARK_GREY.value}); }}"
+                f"QPushButton {{ background-color: #2c2c2c; border: 1px solid {Colors.GREY.value}; border-radius: 4px; padding: 4px 10px; }}"
+                f"QPushButton:hover {{ border-color: {Colors.WHITE.value}; }}"
+                f"QPushButton:checked {{ background-color: {Colors.BLUE.value}; border-color: {Colors.BLUE.value}; }}"
+                f"QMenuBar, QMenu {{ background-color: {Colors.DARK_GREY.value}; color: {Colors.WHITE.value}; }}"
+                f"QMenu::item:selected {{ background-color: {Colors.BLUE.value}; }}"
+            )
+        if save:
+            self._saveAppSettings()
+
+    def _currentSelectedModeName(self) -> str:
+        """Return currently checked thermal profile radio button name, defaulting to Balanced."""
+        for name, rb in self.radioButtons.items():
+            if rb.isChecked():
+                return name
+        return "Balanced"
+
+    def _setModeProgrammatically(self, modeVal: str) -> None:
+        """Select a thermal profile radio button without triggering manual override logic."""
+        target = modeVal if modeVal in self.radioButtons else "Balanced"
+        for name, rb in self.radioButtons.items():
+            rb.blockSignals(True)
+            rb.setChecked(name == target)
+            rb.blockSignals(False)
+        for name, act in self._trayModeActions.items():
+            act.blockSignals(True)
+            act.setChecked(name == target)
+            act.blockSignals(False)
+        self._applySelectedMode(target, save=False)
+
+    def _onRadioButtonToggled(self, checked: bool) -> None:
+        """Handle manual thermal profile selection from the main window radio buttons."""
+        if not checked:
+            return
+        senderRb = self.sender()
+        selectedName: Optional[str] = None
+        for name, rb in self.radioButtons.items():
+            if rb is senderRb:
+                selectedName = name
+                break
+        if selectedName is None:
+            return
+
+        for name, act in self._trayModeActions.items():
+            act.blockSignals(True)
+            act.setChecked(name == selectedName)
+            act.blockSignals(False)
+
+        if self._autoProfileEnabled and self._autoSwitchedByApp is not None:
+            fgExe = self._profileWatcher.getForegroundExe()
+            if fgExe and fgExe in self._appProfileMap and self._appProfileMap[fgExe] != selectedName:
+                self._manualOverrideExe = fgExe
+                self._autoSwitchedByApp = None
+
+        self._applySelectedMode(selectedName, save=True)
+
+    def _onTrayModePicked(self, modeVal: str) -> None:
+        """Handle thermal profile selection from the system tray context menu."""
+        if modeVal not in self.radioButtons:
+            return
+        for name, rb in self.radioButtons.items():
+            rb.blockSignals(True)
+            rb.setChecked(name == modeVal)
+            rb.blockSignals(False)
+        for name, act in self._trayModeActions.items():
+            act.blockSignals(True)
+            act.setChecked(name == modeVal)
+            act.blockSignals(False)
+
+        if self._autoProfileEnabled and self._autoSwitchedByApp is not None:
+            fgExe = self._profileWatcher.getForegroundExe()
+            if fgExe and fgExe in self._appProfileMap and self._appProfileMap[fgExe] != modeVal:
+                self._manualOverrideExe = fgExe
+                self._autoSwitchedByApp = None
+
+        self._applySelectedMode(modeVal, save=True)
+
+    def _onTrayActivated(self, reason: QtWidgets.QSystemTrayIcon.ActivationReason) -> None:
+        """Restore the window on double-click on the tray icon."""
+        if reason == QtWidgets.QSystemTrayIcon.ActivationReason.DoubleClick:
+            self._showFromTray()
+
+    def _applySelectedMode(self, modeVal: str, save: bool = True) -> None:
+        """Apply AWCC thermal mode or custom fan speed with resilient fallback after sleep/wake."""
+        isCustom = modeVal == "Custom"
+        self._gpuWidget.setCustomSliderVisible(isCustom)
+        self._cpuWidget.setCustomSliderVisible(isCustom)
+
+        if isCustom:
+            self._lastSetThermalMode = AWCCThermal.Mode.Custom
+            self._setFansSpeed()
+        else:
+            awccMode = self.PROFILE_TO_MODE.get(modeVal, AWCCThermal.Mode.Balanced)
+            now = float(QtCore.QDateTime.currentSecsSinceEpoch())
+            if self._lastSetThermalMode != awccMode or (now - self._lastApplyAttemptTime) >= 5.0:
+                self._lastApplyAttemptTime = now
+                applied = False
+                try:
+                    applied = self._awcc.setMode(awccMode)
+                except Exception as ex:
+                    print(f"setMode({modeVal}) failed: {ex}")
+                    applied = False
+
+                if not applied:
+                    # Attempt WMI reconnect once (common after sleep/wake) before retrying
+                    try:
+                        if self._awcc.reconnect():
+                            applied = self._awcc.setMode(awccMode)
+                    except Exception as ex:
+                        print(f"setMode({modeVal}) retry failed: {ex}")
+                        applied = False
+
+                if applied:
+                    self._lastSetThermalMode = awccMode
+
+        if save:
+            self._saveAppSettings(activeModeName=modeVal)
+
+    def _setFansSpeed(self) -> None:
+        """Apply custom fan speed percentage to GPU and CPU fans with WMI reconnect fallback."""
+        gpuSpeed = self._gpuWidget.getSpeedSlider()
+        cpuSpeed = self._cpuWidget.getSpeedSlider()
+        self._customFanSpeed = gpuSpeed
+        try:
+            okGpu = self._awcc.setFanSpeed(AWCCThermal.GPUFanIdx, gpuSpeed)
+            okCpu = self._awcc.setFanSpeed(AWCCThermal.CPUFanIdx, cpuSpeed)
+            if not (okGpu and okCpu) and self._awcc.reconnect():
+                self._awcc.setFanSpeed(AWCCThermal.GPUFanIdx, gpuSpeed)
+                self._awcc.setFanSpeed(AWCCThermal.CPUFanIdx, cpuSpeed)
+        except Exception as ex:
+            print(f"Set fan speed skipped: {ex}")
+        self._saveAppSettings(activeModeName="Custom")
+
+    def _evaluateOverheatAlerts(self, cpuTemp: Optional[int], gpuTemp: Optional[int]) -> None:
+        """Track sustained high temps and emit tray warnings without spamming on spikes."""
+        if not self._overheatAlertsEnabled:
+            self._cpuHighSec = 0
+            self._gpuHighSec = 0
+            self._cpuAlertLatched = False
+            self._gpuAlertLatched = False
+            return
+
+        now = QtCore.QDateTime.currentSecsSinceEpoch()
+        stepSec = max(1, int(round(self.TEMP_UPD_PERIOD_MS / 1000.0)))
+
+        # CPU dwell & hysteresis check
+        if cpuTemp is None:
+            self._cpuHighSec = 0
+        elif cpuTemp >= self._cpuOverheatThreshold:
+            self._cpuHighSec += stepSec
+            if (
+                self._cpuHighSec >= self.OVERHEAT_DWELL_SEC
+                and not self._cpuAlertLatched
+                and (now - self._lastCpuAlertTime) >= self.OVERHEAT_COOLDOWN_SEC
+            ):
+                self._cpuAlertLatched = True
+                self._lastCpuAlertTime = float(now)
+                self._emitOverheatNotification(
+                    "High CPU Temperature",
+                    f"CPU has stayed at {cpuTemp}°C (threshold {self._cpuOverheatThreshold}°C) for {self._cpuHighSec}s.",
+                )
+        elif cpuTemp <= (self._cpuOverheatThreshold - self.OVERHEAT_HYSTERESIS_C):
+            self._cpuHighSec = 0
+            self._cpuAlertLatched = False
+        else:
+            self._cpuHighSec = 0
+
+        # GPU dwell & hysteresis check
+        if gpuTemp is None:
+            self._gpuHighSec = 0
+        elif gpuTemp >= self._gpuOverheatThreshold:
+            self._gpuHighSec += stepSec
+            if (
+                self._gpuHighSec >= self.OVERHEAT_DWELL_SEC
+                and not self._gpuAlertLatched
+                and (now - self._lastGpuAlertTime) >= self.OVERHEAT_COOLDOWN_SEC
+            ):
+                self._gpuAlertLatched = True
+                self._lastGpuAlertTime = float(now)
+                self._emitOverheatNotification(
+                    "High GPU Temperature",
+                    f"GPU has stayed at {gpuTemp}°C (threshold {self._gpuOverheatThreshold}°C) for {self._gpuHighSec}s.",
+                )
+        elif gpuTemp <= (self._gpuOverheatThreshold - self.OVERHEAT_HYSTERESIS_C):
+            self._gpuHighSec = 0
+            self._gpuAlertLatched = False
+        else:
+            self._gpuHighSec = 0
+
+    def _emitOverheatNotification(self, title: str, message: str) -> None:
+        """Send a system tray warning message when available, with a console fallback."""
+        print(f"[Overheat Alert] {title}: {message}")
+        if self._trayIcon is not None and QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
+            try:
+                self._trayIcon.showMessage(
+                    title,
+                    message,
+                    QtWidgets.QSystemTrayIcon.MessageIcon.Warning,
+                    6000,
+                )
+            except Exception as ex:
+                print(f"Tray alert notification skipped: {ex}")
+
+    def _showAboutDialog(self) -> None:
+        """Show About dialog."""
+        dlg = AboutDialog(self._version, self.window)
+        dlg.exec()
+
+    def _showFromTray(self) -> None:
+        """Restore and raise main window from system tray."""
+        self.window.showNormal()
+        self.window.activateWindow()
+        self.window.raise_()
+
+    def _quitFromTray(self) -> None:
+        """Persist settings, tear down background threads, and quit application cleanly."""
+        self._saveAppSettings()
+        self.window.allowQuit()
+        self._destroy()
+        try:
+            self._app.closeAllWindows()
+        except Exception:
+            pass
+        self._app.quit()
+
+    def updateAppState(self) -> None:
+        """Update gauges, graph history, auto-profiles, and tray icon on each tick."""
+        self._evaluateAutoProfile()
+
+        gpuTemp, gpuRPM, cpuTemp, cpuRPM = self._readLatestThermal()
+        self._evaluateOverheatAlerts(cpuTemp=cpuTemp, gpuTemp=gpuTemp)
+
+        if gpuTemp is not None:
+            self._gpuWidget.setTemp(gpuTemp)
+        if gpuRPM is not None:
+            self._gpuWidget.setFanRPM(gpuRPM)
+        if cpuTemp is not None:
+            self._cpuWidget.setTemp(cpuTemp)
+        if cpuRPM is not None:
+            self._cpuWidget.setFanRPM(cpuRPM)
+
+        modeVal = self._currentSelectedModeName()
+        if modeVal != self._lastModeVal:
+            self._lastModeVal = modeVal
+            self.modeGroupBox.setTitle(f"Thermal profile ({modeVal})")
+
+        self._graphPanel.addSample(
+            cpuTemp=float(cpuTemp) if cpuTemp is not None else None,
+            gpuTemp=float(gpuTemp) if gpuTemp is not None else None,
+            modeName=modeVal,
+            cpuRpm=cpuRPM,
+            gpuRpm=gpuRPM,
+        )
+
+        if self._trayIcon is not None and self._trayGaugePixmap is not None:
+            trayState = (cpuTemp, gpuTemp, modeVal, self._themeName)
+            if trayState != self._lastTrayState:
+                self._lastTrayState = trayState
+                resized = self._trayGaugePixmap.resizeForScreen()
+                if resized is not None:
+                    self._trayGaugePixmap = resized
+                self._trayGaugePixmap.update(
+                    (cpuTemp if cpuTemp is not None else 0, gpuTemp if gpuTemp is not None else 0),
+                    stars=(modeVal == "G-Mode"),
+                )
+                self._trayIcon.setIcon(QtGui.QIcon(self._trayGaugePixmap))
+                self._trayIcon.setToolTip(
+                    f"[{self._themeName}] CPU: {cpuTemp if cpuTemp is not None else '–'}°C ({cpuRPM if cpuRPM is not None else '–'} RPM)\n"
+                    f"GPU: {gpuTemp if gpuTemp is not None else '–'}°C ({gpuRPM if gpuRPM is not None else '–'} RPM)\n"
+                    f"Profile: {modeVal}"
+                )
+
+    def _destroy(self) -> None:
+        """Stop background threads, periodic timers, and graph poller on exit."""
+        if self._destroyed:
+            return
+        self._destroyed = True
+
+        if self._updateGaugesTask is not None:
+            try:
+                self._updateGaugesTask.stop()
+                self._updateGaugesTask.setParent(None)
+            except Exception:
+                pass
+            self._updateGaugesTask = None
+
+        if self._thermalTimer is not None:
+            try:
+                self._thermalTimer.stop()
+                self._thermalTimer.deleteLater()
+            except Exception:
+                pass
+            self._thermalTimer = None
+
+        if self._thermalThread is not None:
+            try:
+                self._thermalThread.requestInterruption()
+                self._thermalThread.quit()
+                if not self._thermalThread.wait(400):
+                    self._thermalThread.terminate()
+                    self._thermalThread.wait(200)
+            except Exception:
+                pass
+            self._thermalThread = None
+
+        if self.gModeHotKey is not None:
+            try:
+                self.gModeHotKey.stop()
+                if not self.gModeHotKey.wait(400):
+                    self.gModeHotKey.terminate()
+                    self.gModeHotKey.wait(200)
+            except Exception:
+                pass
+            self.gModeHotKey = None
+
+        if getattr(self, "_graphPanel", None) is not None:
+            try:
+                self._graphPanel.shutdown()
+            except Exception:
+                pass
+
+        if getattr(self, "_trayIcon", None) is not None:
+            try:
+                self._trayIcon.hide()
+                self._trayIcon.deleteLater()
+            except Exception:
+                pass
+            self._trayIcon = None
+
+        self._bgAwcc = None
+        self._awcc = None
+        print("Cleanup: done")
